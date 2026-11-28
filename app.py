@@ -902,16 +902,14 @@ def research_adjusted_mean(base, independent, reference_usage, expected_usage, a
     return anchor, anchor * (1 + total_change / 100), usage_change, total_change
 
 
-def research_pick_signal(mean, sigma, line, distribution, market_over, moved):
+def research_pick_signal(line, model_more):
     if float(line).is_integer():
-        return 'Pass — whole-number line adds push risk.', None
-    over = prob_model(mean, sigma, line, 'Over', distribution)
-    gap = (over - market_over) * 100
-    if moved:
-        return 'Recheck — sportsbook line moved since opening.', gap
-    if abs(gap) < 3:
-        return 'Pass — model and market are within 3 percentage points.', gap
-    return ('Model lean: More' if gap > 0 else 'Model lean: Less'), gap
+        return 'Pass — whole-number line adds push risk.'
+    if model_more is None or not math.isfinite(model_more) or not 0 <= model_more <= 100:
+        return 'Pass — insufficient verified data for a confidence estimate.'
+    if 40 < model_more < 60:
+        return 'Pass — neither side reaches 60% model confidence.'
+    return 'Model lean: More' if model_more >= 60 else 'Model lean: Less'
 
 
 def pick_research_inputs(sport, baseline, sigma, line, distribution, nba_context_used,
@@ -967,22 +965,19 @@ def pick_research_inputs(sport, baseline, sigma, line, distribution, nba_context
             price_over = st.number_input('Current Over odds (American)', value=None, step=1, key=widget_scope + ':' + ('Current Over odds (American)'))
         with odds_cols[1]:
             price_under = st.number_input('Current Under odds (American)', value=None, step=1, key=widget_scope + ':' + ('Current Under odds (American)'))
-        moved = opening is not None and current is not None and abs(current - opening) > 1e-9
         if opening is not None and current is not None:
             st.caption(f'Opening {opening:g} → current {current:g} ({current - opening:+g}).')
-        market_over = signal = None
+        model_more = 100 * prob_model(adjusted, sigma, line, 'Over', distribution)
+        signal = research_pick_signal(line, model_more)
+        st.write(f'**{signal}**')
+        market_over = None
         if current is not None and abs(current - line) > 1e-9:
             st.info('Enter sportsbook odds at the exact PrizePicks line for a comparable market estimate.')
         elif current is not None and all(price is not None and abs(price) >= 100
                                          for price in (price_over, price_under)):
             implied_over, implied_under = american_prob(price_over), american_prob(price_under)
             market_over = implied_over / (implied_over + implied_under)
-            signal, gap = research_pick_signal(adjusted, sigma, line, distribution, market_over, moved)
-            st.write(f'**{signal}**')
-            if gap is not None:
-                st.caption(f'Model Over estimate differs from the no-vig sportsbook estimate by {gap:+.1f} percentage points.')
-        else:
-            st.info('Enter two valid sportsbook prices at the current line to generate a research pick signal.')
+            st.caption(f'Model More estimate {model_more:.1f}% · sportsbook comparison {market_over:.1%}.')
         recorded = [f'Anchor {anchor:.2f}', f'usage adjustment {usage_change:+.1f}%',
                     f'total adjustment {total_change:+.1f}%', *evidence]
         if opening is not None:
@@ -1238,7 +1233,6 @@ def nba_automatic_context(logs, row, game_date, injuries=None, role_history=None
     elif injury_key in ('questionable', 'doubtful'):
         status = 'Hold · player availability uncertain'
     lean = None
-    gap = None
     model_over = None
     line = float(row['line'])
     minutes_sensitive = mean_minutes > 0 and (
@@ -1248,17 +1242,11 @@ def nba_automatic_context(logs, row, game_date, injuries=None, role_history=None
     if not status.startswith('Hold') and deviation > 0 and not line.is_integer():
         model_over = 100 * prob_model(projection, deviation, line, 'Over',
                                      'Normal (continuous approximation)')
-    estimate = row.get('market_estimate_pct')
-    market_side = row.get('side')
-    if not status.startswith('Hold') and pd.notna(estimate) and market_side in ('Over', 'Under') and deviation > 0:
-        market_over = (estimate if market_side == 'Over' else 100 - estimate) / 100
+    if not status.startswith('Hold'):
         moved = row.get('PrizePicks line change')
-        lean, gap = research_pick_signal(projection, deviation, float(row['line']),
-                                         'Normal (continuous approximation)', market_over, False)
+        lean = research_pick_signal(line, model_over)
         if pd.notna(moved) and moved != 0 and lean.startswith('Model lean'):
             lean = 'Recheck — PrizePicks line changed since first observed.'
-        if lean.startswith('Model lean') and row.get('Lopsided game flag') == 'Elevated':
-            lean = 'Recheck — large market spread could change minutes.'
         if lean.startswith('Model lean') and minutes_sensitive:
             lean = 'Recheck — sensitive to playing time.'
     return {
@@ -1277,7 +1265,6 @@ def nba_automatic_context(logs, row, game_date, injuries=None, role_history=None
         'Days since last appearance': (game_date - latest_date).days,
         'Opponent team defense rank': f'{defense_rank}/{len(eligible)}' if defense_rank else None,
         'Projected stat': round(projection, 2), 'Season standard deviation': round(deviation, 2),
-        'Model–market Over gap (pp)': round(gap, 1) if gap is not None else None,
         'Model signal': lean, 'Model More estimate (%)': model_over,
         'Venue split games': len(same_venue), 'Defense factor applied': defense_basis,
         'Last player game in feed': str(latest_date), **role, **usage,
@@ -1303,15 +1290,8 @@ def pick_evaluation(row):
         outcome = status
     elif signal:
         outcome = signal
-    elif model_stat is not None and offer_line.is_integer():
-        outcome = 'Pass — whole-number line adds push risk.'
     elif model_stat is not None:
-        outcome = 'Projection only — no exact sportsbook comparison for a pick signal.'
-    elif consensus is not None and market_side in ('Over', 'Under'):
-        if math.isclose(float(consensus), 50):
-            outcome = 'Sportsbook consensus is even'
-        else:
-            outcome = 'Sportsbook lean: ' + ('More' if market_side == 'Over' else 'Less')
+        outcome = research_pick_signal(offer_line, model_more)
     else:
         outcome = 'No automatic lean available'
 
@@ -1367,9 +1347,6 @@ def pick_evaluation(row):
         factors.append(f"PrizePicks moved {value('PrizePicks line change'):+g} from the first recorded line.")
     if value('Lopsided game flag') == 'Elevated':
         factors.append('The game spread flagged increased blowout risk.')
-    gap = value('Model–market Over gap (pp)')
-    if gap is not None:
-        factors.append(f'Model More estimate is {gap:+.1f} percentage points from sportsbook consensus.')
     rating, separator, reason = outcome.partition(' — ')
     if not separator and outcome.startswith('Hold'):
         rating, _, reason = outcome.partition(' · ')
@@ -1379,16 +1356,12 @@ def pick_evaluation(row):
         if evidence:
             reason = f'{reason.rstrip(".")} ({evidence})'
     elif outcome.startswith('Model lean:'):
-        gap = value('Model–market Over gap (pp)')
-        if gap is not None:
-            reason = f'The model’s More estimate is {abs(gap):.1f} percentage points {"above" if gap >= 0 else "below"} sportsbook consensus.'
-        else:
-            reason = f'The model favors this side at the posted {offer_line:g} line.'
-    elif outcome.startswith('Sportsbook'):
-        reason = factors[0]
+        confidence = model_more if outcome.endswith('More') else 100 - model_more if model_more is not None else None
+        reason = (f'The research model estimates {confidence:.1f}% for this side at the posted {offer_line:g} line.'
+                  if confidence is not None else f'The research projection favors this side at the posted {offer_line:g} line.')
     elif not separator:
         reason = (f'{status.rstrip(".")}.' if status else
-                  'No verified player projection or exact-line sportsbook comparison is available.')
+                  'No verified player projection is available for this market.')
     return rating, reason.rstrip('.') + '.', model_more, factors
 
 
@@ -1717,19 +1690,12 @@ def nfl_automatic_context(stats, games, row, today, injuries=None, depth=None, n
     sigma = float(player[stat].std())
     line = float(row['line'])
     model_over = 100 * prob_model(projection, sigma, line, 'Over', 'Normal') if not hold and sigma > 0 and not line.is_integer() else None
-    lean = gap = None
-    odds = row.get('market_estimate_pct')
-    side = row.get('side')
-    if not hold and pd.notna(odds) and side in ('Over', 'Under') and sigma > 0:
-        over = (odds if side == 'Over' else 100 - odds) / 100
-        lean, gap = research_pick_signal(projection, sigma, line, 'Normal', over, False)
-        if lean.startswith('Model lean'):
-            if pd.notna(row.get('PrizePicks line change')) and row['PrizePicks line change'] != 0:
-                lean = 'Recheck — PrizePicks line changed since first observed.'
-            elif row.get('Lopsided game flag') == 'Elevated':
-                lean = 'Recheck — large market spread could change late-game play calling.'
-            elif weather['Weather review'].startswith('Recheck'):
-                lean = 'Recheck — National Weather Service forecast flags weather risk.'
+    lean = None if hold else research_pick_signal(line, model_over)
+    if lean and lean.startswith('Model lean'):
+        if pd.notna(row.get('PrizePicks line change')) and row['PrizePicks line change'] != 0:
+            lean = 'Recheck — PrizePicks line changed since first observed.'
+        elif weather['Weather review'].startswith('Recheck'):
+            lean = 'Recheck — National Weather Service forecast flags weather risk.'
     return {
         'Auto status': ('Hold · check NFL injury or practice status' if hold else
                         'Pregame NFL model · starting lineup unconfirmed'),
@@ -1745,7 +1711,6 @@ def nfl_automatic_context(stats, games, row, today, injuries=None, depth=None, n
         'Defense factor applied': 'Team defense' if rank else None,
         'Projected stat': round(projection, 2), 'Season standard deviation': round(sigma, 2),
         'Model More estimate (%)': model_over, 'Model signal': lean,
-        'Model–market Over gap (pp)': round(gap, 1) if gap is not None else None,
     }
 
 
@@ -2448,18 +2413,24 @@ def describe_board_coverage(row, now):
 
 
 def eligible_model_leans(board):
-    if not {'Model signal', 'Model–market Over gap (pp)'}.issubset(board.columns):
+    if not {'Model signal', 'Model More estimate (%)'}.issubset(board.columns):
         return pd.Series(np.nan, index=board.index)
     eligible = board['Model signal'].isin(['Model lean: More', 'Model lean: Less'])
     if 'Pregame recheck' in board:
         eligible &= board['Pregame recheck'].fillna('').eq('')
-    gap = pd.to_numeric(board['Model–market Over gap (pp)'], errors='coerce')
-    return gap.abs().where(eligible & np.isfinite(gap))
+    more = pd.to_numeric(board['Model More estimate (%)'], errors='coerce')
+    confidence = more.where(board['Model signal'].eq('Model lean: More'), 100 - more)
+    return confidence.where(eligible & confidence.between(60, 100))
 
 
 def rank_model_leans(board):
     order = eligible_model_leans(board).reset_index(drop=True)
-    return board.iloc[order.sort_values(ascending=False, kind='stable').index]
+    sort = board.reindex(columns=['event', 'player', 'market', 'line']).reset_index(drop=True)
+    sort['confidence'] = order
+    return board.iloc[sort.sort_values(
+        ['confidence', 'event', 'player', 'market', 'line'], ascending=[False, True, True, True, True],
+        kind='stable',
+    ).index]
 
 
 def pregame_watchlist(board):
@@ -2560,8 +2531,9 @@ def paper_pick_summary(board, sport, platform):
         market = str(row['market']).removeprefix('player_').replace('_', ' ')
         side = row['Model signal'].removeprefix('Model lean: ')
         matchup = str(row['event'])
-        gap = abs(float(row['Model–market Over gap (pp)']))
-        lines.append(f"{row['player']} · {side} {row['line']:g} {market} · {matchup} · {gap:g} pp model–market gap")
+        more = float(row['Model More estimate (%)'])
+        confidence = more if side == 'More' else 100 - more
+        lines.append(f"{row['player']} · {side} {row['line']:g} {market} · {matchup} · {confidence:.1f}% model confidence")
     return '\n'.join(lines)
 
 
@@ -2632,6 +2604,8 @@ def show_best_picks_board(picks, sport, board_scope, platform='PrizePicks', sour
         full_board = observed_line_movement(full_board, history, now)
     st.subheader(f'{platform} · {sport} prop review')
     st.caption(f'{len(full_board)} lines. Select a row to review the available evidence.')
+    if sport in adapters:
+        st.caption('Research leans require at least 60% estimated confidence at the posted line. This threshold has not been validated as a hit rate.')
     board_key = f'{sport}:{platform}'
     search, market_filter = st.columns(2)
     query = search.text_input('Find a player or matchup', key=f'board_search:{board_key}')
@@ -2658,7 +2632,7 @@ def show_best_picks_board(picks, sport, board_scope, platform='PrizePicks', sour
                 return
         else:
             st.caption(f'{size}-prop paper lineup')
-        st.caption('Takes the largest model-to-market gaps first, with one prop per player and matchup. Joint probabilities and site payouts are unmodeled.')
+        st.caption('Takes the strongest research-model confidence first, with one prop per player and matchup. Joint probabilities and site payouts are unmodeled.')
         with st.expander('Copy paper lineup'):
             st.code(paper_pick_summary(full_board, sport, platform), language=None)
     if review_order == 'Pregame watchlist':
@@ -2669,12 +2643,12 @@ def show_best_picks_board(picks, sport, board_scope, platform='PrizePicks', sour
         st.caption(f'{len(full_board)} lines flagged for another look before game time.')
     if review_order in ('Strongest model leans first', 'Top 10 leans'):
         full_board = rank_model_leans(full_board)
-        st.caption('Eligible More and Less leans are ordered by the size of the model’s gap from exact-line sportsbook consensus.')
+        st.caption('Eligible More and Less leans are ordered by research-model confidence. Sportsbook odds are comparison only.')
     if review_order == 'Top 10 leans':
         eligible = eligible_model_leans(full_board).notna().to_numpy()
         full_board = full_board.iloc[eligible].head(10)
         if full_board.empty:
-            st.info('No eligible model leans with exact-line sportsbook comparisons on this board.')
+            st.info('No research leans meet the confidence and availability thresholds on this board.')
             return
         st.caption(f'{len(full_board)} eligible leans shown.')
         with st.expander('Copy ranked picks'):
@@ -3472,7 +3446,7 @@ with best:
             auto_load = st.checkbox('Automatically load the first board', value=True,
                                     help='Loads one game and one market for today per sport in this session. Other boards and refreshes use the button.')
             scan_markets = st.multiselect('Markets to load', allowed_markets, default=allowed_markets[:1])
-            compare = st.checkbox('Compare with sportsbooks', value=True,
+            compare = st.checkbox('Compare with sportsbooks', value=False,
                                   help=f'Turn off to load {platform} lines at half the maximum credit cost.')
             if compare:
                 environment = st.checkbox('Include game spread and total',
@@ -3644,6 +3618,8 @@ with tab2:
         market_over = 100 * researched_market_over
     if mu is not None:
         p=prob_model(mu,sigma,line,side,dist); mp=market_over/100 if side=='Over' else 1-market_over/100
+        st.write(f"**{research_pick_signal(line, 100 * prob_model(mu, sigma, line, 'Over', dist))}**")
+        st.caption('The research rating uses the player model. Market estimates are shown separately.')
         edge=p-mp; ev=p*payout-(1-p)
         m1,m2,m3,m4=st.columns(4)
         m1.metric('Model hit estimate',f'{p:.1%}');m2.metric('Market estimate',f'{mp:.1%}');m3.metric('Model-market gap',f'{edge:+.1%}');m4.metric('Illustrative binary EV',f'{ev:+.1%}')
